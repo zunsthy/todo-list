@@ -4,8 +4,8 @@ r"""Extract footprint drafts from photo metadata, offline and without dependenci
 Requirements: Python 3.9+. Copy this file to Windows; no project setup is needed.
 
 Usage in PowerShell:
-    py -3 .\photo-footprints.py "D:\Photos"
-    python .\photo-footprints.py "D:\Photos"    # If the py launcher is unavailable.
+    py -3 .\photo-footprints.windows.py "D:\Photos"
+    python .\photo-footprints.windows.py "D:\Photos"    # If the py launcher is unavailable.
 
 The only argument is a folder path. Only image files directly inside that folder
 are scanned; subfolders are ignored. Photos are never modified or uploaded.
