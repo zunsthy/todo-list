@@ -189,7 +189,9 @@ export const HexMapView = (props: {
             type="button"
             aria-label="放大地图"
             title={
-              status.canZoomIn ? "放大地图" : "已达到单格约 5 km 的放大上限"
+              status.canZoomIn
+                ? "放大地图"
+                : "已达到放大上限（北纬 35° 处单格约 5 km）"
             }
             disabled={!hasBoundaries || !status.canZoomIn}
             onClick={() => engine.current?.zoom(1.7)}

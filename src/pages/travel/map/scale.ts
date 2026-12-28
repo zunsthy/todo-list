@@ -1,30 +1,11 @@
 import { metersPerMapUnit } from "./geometry.ts";
-import { hexRadius, type Camera, type Size } from "./layout.ts";
-
-const MIN_HEX_METERS = 5000;
-
-// Use the grid's horizontal cell spacing, not the scale bar's label. Both
-// distance calculations refer to the latitude at the viewport center.
-export const maxMapZoom = (camera: Camera, size: Size): number => {
-  const units = metersPerMapUnit([
-    (size.width / 2 - camera.x) / camera.k,
-    (size.height / 2 - camera.y) / camera.k,
-  ]);
-  return Math.max(
-    0.1,
-    Math.min(
-      16384,
-      units === null
-        ? camera.k
-        : (hexRadius(size) * Math.sqrt(3) * units) / MIN_HEX_METERS,
-    ),
-  );
-};
+import { MAX_MAP_ZOOM } from "./hexGrid.ts";
+import type { Camera, Size } from "./layout.ts";
 
 // Programmatic transforms (focus/reset/resize) bypass D3's scale extent.
-// Clamp them too, keeping the target's geographic center in place.
+// Clamp them too, keeping the target's geographic center in place
 export const limitMapZoom = (camera: Camera, size: Size): Camera => {
-  const k = Math.min(camera.k, maxMapZoom(camera, size));
+  const k = Math.min(camera.k, MAX_MAP_ZOOM);
   if (k === camera.k) return camera;
   const ratio = k / camera.k;
   return {

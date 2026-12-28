@@ -10,7 +10,8 @@ import {
   prepareBoundary,
   projectPosition,
 } from "./geometry.ts";
-import { limitMapZoom, mapScaleBar, maxMapZoom } from "./scale.ts";
+import { gridForZoom, MAX_MAP_ZOOM } from "./hexGrid.ts";
+import { limitMapZoom, mapScaleBar } from "./scale.ts";
 import {
   footprintColor,
   footprintWeight,
@@ -23,8 +24,6 @@ import {
   bufferedViewport,
   canExpandRegion,
   fitBounds,
-  hexGridOffset,
-  hexRadius,
   inViewport,
   visibleRegions,
   type RegionMetrics,
@@ -94,7 +93,11 @@ test("map scale fits narrow viewports and hides for unusable views", () => {
   assert.equal(mapScaleBar(camera, { width: 1, height: 1 }), null);
 });
 
-test("zoom stops at 5 km cell spacing for different latitudes and canvas sizes", () => {
+test("zoom stops at the fixed 5 km grid for different latitudes and canvas sizes", () => {
+  const reference = projectPosition({
+    coordinates: [0, 35],
+    coordinateSystem: "WGS84",
+  })!;
   for (const size of [
     { width: 800, height: 600 },
     { width: 3840, height: 2160 },
@@ -111,8 +114,7 @@ test("zoom stops at 5 km cell spacing for different latitudes and canvas sizes",
       };
       const limited = limitMapZoom(camera, size);
       const meters =
-        (hexRadius(size) * Math.sqrt(3) * metersPerMapUnit(center)!) /
-        limited.k;
+        gridForZoom(limited.k).width * metersPerMapUnit(reference)!;
       assert(Math.abs(meters - 5000) < 1e-6);
       assert(limited.k < camera.k);
       assert(
@@ -121,7 +123,7 @@ test("zoom stops at 5 km cell spacing for different latitudes and canvas sizes",
       assert(
         Math.abs((size.height / 2 - limited.y) / limited.k - center[1]) < 1e-9,
       );
-      assert(Math.abs(limited.k - maxMapZoom(limited, size)) < 1e-9);
+      assert.equal(limited.k, MAX_MAP_ZOOM);
     }
   }
 });
@@ -240,27 +242,29 @@ test("footprint positions use the boundary projection and their own CRS", () => 
 });
 
 test("hex grid origins stay aligned to map coordinates across pan and row wraps", () => {
-  const radius = 6.5;
-  const periods = [radius * Math.sqrt(3), radius * 3];
+  const grid = gridForZoom(6.5);
+  const original = grid.cellAt([1680, 800]);
+  const size = { width: 300, height: 200 };
   for (const [x, y] of [
     [0, 0],
     [37.25, 19.75],
     [-63.4, -28.2],
     [-14392.6, -8457.25],
   ] as const) {
-    const camera = { x, y, k: 6.5 };
-    const offset = hexGridOffset(camera, radius);
-    for (let axis = 0; axis < 2; axis++) {
-      const period = periods[axis]!;
-      const translation = axis === 0 ? camera.x : camera.y;
-      const cycles = (translation - offset[axis]!) / period;
-      assert(Math.abs(cycles - Math.round(cycles)) < 1e-9);
-      assert(offset[axis]! <= -period && offset[axis]! >= -2 * period);
-    }
-    const oneRow = hexGridOffset({ ...camera, y: y + radius * 1.5 }, radius);
-    const worldRowShift =
-      (oneRow[1] - (y + radius * 1.5) - (offset[1] - y)) / (radius * 1.5);
-    assert(Math.abs(worldRowShift / 2 - Math.round(worldRowShift / 2)) < 1e-9);
+    const k = 6.5 + (x % 1);
+    const current = gridForZoom(k, grid);
+    const camera = {
+      x: size.width / 2 - original.x * k + (x % size.width) / 2,
+      y: size.height / 2 - original.y * k + (y % size.height) / 2,
+      k,
+    };
+    const cells = [...current.centers(current.bounds(camera, size))];
+    assert.deepEqual(
+      cells.find(({ key }) => key === original.key),
+      original,
+    );
+    for (const cell of cells)
+      assert.deepEqual(current.cellAt([cell.x, cell.y]), cell);
   }
 });
 

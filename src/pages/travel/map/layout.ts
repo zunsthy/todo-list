@@ -16,19 +16,6 @@ export interface Size {
   height: number;
 }
 
-export const HEX_RADIUS = 6;
-export const hexRadius = ({ width, height }: Size): number =>
-  Math.max(HEX_RADIUS, Math.round(Math.sqrt((width * height) / 18000) * 2) / 2);
-
-export const hexGridOffset = (camera: Camera, radius: number): Point => {
-  // Two rows form a repeating rectangle; a single-row offset would change
-  // the staggered column alignment. Keep extra cells above/left for clipping.
-  const periods: Point = [radius * Math.sqrt(3), radius * 3];
-  return periods.map((period, axis) => {
-    const translation = axis === 0 ? camera.x : camera.y;
-    return (((translation % period) + period) % period) - 2 * period;
-  }) as Point;
-};
 export const bufferedViewport = (camera: Camera, size: Size) => {
   const offset: Point = [
     Math.ceil(size.width / 10),
@@ -42,6 +29,25 @@ export const bufferedViewport = (camera: Camera, size: Size) => {
       height: size.height + offset[1] * 2,
     },
   };
+};
+
+// Evaluate coverage in screen pixels even when the buffer and the visible
+// camera have different scales during a zoom
+export const coversViewport = (
+  buffer: { camera: Camera; size: Size },
+  camera: Camera,
+  size: Size,
+  margin = 0,
+) => {
+  const k = camera.k / buffer.camera.k;
+  const x = camera.x - buffer.camera.x * k;
+  const y = camera.y - buffer.camera.y * k;
+  return (
+    x <= -margin &&
+    y <= -margin &&
+    x + buffer.size.width * k >= size.width + margin &&
+    y + buffer.size.height * k >= size.height + margin
+  );
 };
 export const screenSize = (metrics: RegionMetrics, k: number) => ({
   width: (metrics.bounds[1][0] - metrics.bounds[0][0]) * k,

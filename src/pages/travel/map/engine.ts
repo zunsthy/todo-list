@@ -1,23 +1,20 @@
 import { select, zoom, zoomIdentity, type D3ZoomEvent } from "d3";
 import { buildTree } from "../model.ts";
 import type { Footprint, Region, RegionBoundary } from "../types.ts";
-import { prepareBoundary, type PreparedBoundary } from "./geometry.ts";
+import { BoundaryCache } from "./boundaryCache.ts";
+import { MAX_MAP_ZOOM } from "./hexGrid.ts";
+import { CameraMotion } from "./motion.ts";
 import {
   boundaryFrontier,
   bufferedViewport,
+  coversViewport,
   fitBounds,
   inViewport,
   visibleRegions,
-  type Bounds,
   type Size,
 } from "./layout.ts";
 import { HexMapRenderer, type MapHit } from "./renderer.ts";
-import {
-  limitMapZoom,
-  mapScaleBar,
-  maxMapZoom,
-  type MapScaleBar,
-} from "./scale.ts";
+import { limitMapZoom, mapScaleBar, type MapScaleBar } from "./scale.ts";
 
 export interface MapStatus {
   loading: boolean;
@@ -45,6 +42,7 @@ export const createHexMap = (
   options: MapOptions,
 ) => {
   let regions: Region[] = [],
+    base: Region[] = [],
     footprints: Footprint[] = [],
     tree = buildTree({ regions, footprints: [] });
   let size: Size = { width: 1, height: 1 },
@@ -54,12 +52,15 @@ export const createHexMap = (
     needsRefresh = true,
     initialized = false,
     moving = false,
-    changed = false,
+    zoomingByStep = false,
+    refreshing: number | undefined,
     sequence = 0;
   let selectedId: string | null = null,
     hoveredId: string | null = null;
   let frame = 0,
-    timer: ReturnType<typeof setTimeout> | undefined;
+    lastStatusFrame = 0,
+    timer: ReturnType<typeof setTimeout> | undefined,
+    waitingForCoverage = false;
   let status: MapStatus = {
     loading: true,
     visible: 0,
@@ -69,17 +70,20 @@ export const createHexMap = (
     canZoomIn: true,
     error: "",
   };
-  const cache = new Map<string, PreparedBoundary>();
-  const pending = new Map<string, Promise<void>>(),
-    missing = new Set<string>();
+  const boundaries = new BoundaryCache(options.readBoundary);
+  const { shapes: cache, missing } = boundaries;
   const renderer = new HexMapRenderer(canvas);
+  const motion = new CameraMotion();
   const announce = (changes: Partial<MapStatus>) => {
     status = {
       ...status,
       ...changes,
-      scale: camera.k,
-      scaleBar: initialized && cache.size ? mapScaleBar(camera, size) : null,
-      canZoomIn: camera.k < maxMapZoom(camera, size) * (1 - 1e-9),
+      scale: motion.current.k,
+      scaleBar:
+        initialized && boundaries.metrics.size
+          ? mapScaleBar(motion.current, size)
+          : null,
+      canZoomIn: camera.k < MAX_MAP_ZOOM * (1 - 1e-9),
       missing: missing.size,
     };
     if (!destroyed) options.onStatus(status);
@@ -89,73 +93,37 @@ export const createHexMap = (
     options.onHover(null);
   };
   const paint = () => {
-    if (!active || frame) return;
-    frame = requestAnimationFrame(() => {
+    if (!active || destroyed || frame) return;
+    frame = requestAnimationFrame((now) => {
       frame = 0;
-      if (!destroyed && active)
-        renderer.paint(camera, moving ? null : hoveredId);
+      if (destroyed || !active) return;
+      const animating = motion.animating;
+      motion.advance(camera, now);
+      if (
+        waitingForCoverage &&
+        coversViewport(bufferedViewport(camera, size), motion.current, size)
+      ) {
+        schedule();
+      }
+      const fading = renderer.paint(
+        motion.current,
+        moving ? null : hoveredId,
+        now,
+      );
+      // Keep the scale bar in sync without rerendering the region selector
+      // for every frame on high-refresh displays
+      if (
+        (animating && !motion.animating) ||
+        ((animating || moving) && now - lastStatusFrame >= 32)
+      ) {
+        announce({});
+        lastStatusFrame = now;
+      }
+      if (motion.animating || fading) paint();
     });
   };
-  const load = async (keys: string[]) => {
-    const token = sequence;
-    let index = 0;
-    const worker = async () => {
-      while (
-        index < keys.length &&
-        !destroyed &&
-        active &&
-        token === sequence
-      ) {
-        const key = keys[index++]!;
-        if (cache.has(key) || missing.has(key)) continue;
-        while (
-          !cache.has(key) &&
-          !missing.has(key) &&
-          active &&
-          !destroyed &&
-          token === sequence
-        ) {
-          if (!pending.has(key)) {
-            const task = (async () => {
-              const boundary = await options.readBoundary(key);
-              if (destroyed || !active || token !== sequence) return;
-              if (!boundary) {
-                missing.add(key);
-                return;
-              }
-              cache.set(key, prepareBoundary(boundary));
-              // Large original geometries are prepared once, without blocking a
-              // whole batch of district reads behind a single long render task.
-              await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            })().finally(() => pending.delete(key));
-            pending.set(key, task);
-          }
-          // A read from a cancelled view may finish without filling the cache.
-          // Retry that key for the current view rather than fitting partial bounds.
-          await pending.get(key);
-        }
-      }
-    };
-    await Promise.all(Array.from({ length: 3 }, worker));
-  };
-  const boundsFor = (ids: Region[]): Bounds | null => {
-    const shapes = ids.flatMap((r) =>
-      r.boundaryKey && cache.has(r.boundaryKey)
-        ? [cache.get(r.boundaryKey)!]
-        : [],
-    );
-    if (!shapes.length) return null;
-    return [
-      [
-        Math.min(...shapes.map((s) => s.bounds[0][0])),
-        Math.min(...shapes.map((s) => s.bounds[0][1])),
-      ],
-      [
-        Math.max(...shapes.map((s) => s.bounds[1][0])),
-        Math.max(...shapes.map((s) => s.bounds[1][1])),
-      ],
-    ];
-  };
+  const load = (keys: string[], token: number) =>
+    boundaries.load(keys, () => active && !destroyed && token === sequence);
   const setCamera = (next: { x: number; y: number; k: number }) => {
     const limited = limitMapZoom(next, size);
     select(canvas).call(
@@ -170,13 +138,16 @@ export const createHexMap = (
   const refresh = async () => {
     if (destroyed || !active || size.width < 2 || !regions.length) return;
     const token = ++sequence;
-    announce({ loading: true, error: "" });
+    refreshing = token;
     try {
       if (!initialized) {
-        const base = boundaryFrontier(regions);
-        await load(base.map((r) => r.boundaryKey!));
+        announce({ loading: true, error: "" });
+        await load(
+          base.map((r) => r.boundaryKey!),
+          token,
+        );
         if (token !== sequence || destroyed) return;
-        const bounds = boundsFor(base);
+        const bounds = boundaries.boundsFor(base);
         initialized = true;
         if (bounds) {
           setCamera(fitBounds(bounds, size));
@@ -184,21 +155,41 @@ export const createHexMap = (
         }
       }
       const buffer = bufferedViewport(camera, size);
-      const gather = () =>
-        visibleRegions(regions, cache, buffer.camera, buffer.size, missing);
+      const gather = () => {
+        const view = visibleRegions(
+          regions,
+          boundaries.metrics,
+          buffer.camera,
+          buffer.size,
+          missing,
+        );
+        for (const region of view.visible) {
+          if (!cache.has(region.boundaryKey!))
+            view.needed.push(region.boundaryKey!);
+        }
+        return view;
+      };
       let view = gather();
+      if (view.needed.length) announce({ loading: true, error: "" });
       while (view.needed.length) {
-        await load(view.needed);
+        await load(view.needed, token);
         if (token !== sequence || destroyed) return;
         view = gather();
       }
       if (token !== sequence || destroyed) return;
+      // A zoom-in target covers less ground than the current frame. Keep
+      // the larger image until the new buffer covers all four corners
+      if (motion.animating && !coversViewport(buffer, motion.current, size)) {
+        waitingForCoverage = true;
+        return;
+      }
       renderer.render(
         view.visible.map((region) => {
           const boundary = cache.get(region.boundaryKey!)!;
           return {
             region,
             geometry: boundary.geometry,
+            bounds: boundary.bounds,
           };
         }),
         camera,
@@ -207,32 +198,25 @@ export const createHexMap = (
       needsRefresh = false;
       announce({
         loading: false,
+        error: "",
         visible: view.visible.filter((region) =>
           inViewport(cache.get(region.boundaryKey!)!.bounds, camera, size),
         ).length,
       });
       paint();
-      // Keep a bounded working set. Detail selection still needs the current
-      // view's ancestors, even though those ancestors are no longer drawn.
-      const protectedKeys = new Set(
-        [
-          ...boundaryFrontier(regions),
-          ...view.visible.flatMap((r) => tree.path(r.id)),
-        ].map((r) => r.boundaryKey),
-      );
-      for (const key of cache.keys()) {
-        if (cache.size <= 160) break;
-        if (!protectedKeys.has(key)) cache.delete(key);
-      }
+      boundaries.trim(base, view.visible, tree.path);
     } catch (error) {
       if (!destroyed && token === sequence)
         announce({
           loading: false,
           error: error instanceof Error ? error.message : String(error),
         });
+    } finally {
+      if (refreshing === token) refreshing = undefined;
     }
   };
-  const schedule = () => {
+  const schedule = (delay = 0) => {
+    waitingForCoverage = false;
     needsRefresh = true;
     clearTimeout(timer);
     timer = undefined;
@@ -240,10 +224,11 @@ export const createHexMap = (
     timer = setTimeout(() => {
       timer = undefined;
       void refresh();
-    }, 90);
+    }, delay);
   };
   const behavior = zoom<HTMLCanvasElement, unknown>()
-    .scaleExtent([0.1, maxMapZoom(camera, size)])
+    // Panning changes the local scale bar but never the grid or zoom limit
+    .scaleExtent([0.1, MAX_MAP_ZOOM])
     .clickDistance(4)
     .filter(
       (event) =>
@@ -254,42 +239,58 @@ export const createHexMap = (
     )
     .on("start", () => {
       moving = true;
-      changed = false;
       clearHover();
     })
     .on("zoom", (event: D3ZoomEvent<HTMLCanvasElement, unknown>) => {
+      // A resize may restore the center just before a hidden map resumes
+      if (destroyed || (!active && event.sourceEvent)) return;
       const cameraChanged =
         camera.x !== event.transform.x ||
         camera.y !== event.transform.y ||
         camera.k !== event.transform.k;
       camera = event.transform;
-      // Latitude changes the next zoom limit, but panning must not itself
-      // zoom out or rebuild the map at a different geographic resolution.
-      behavior.scaleExtent([0.1, Math.max(camera.k, maxMapZoom(camera, size))]);
       if (cameraChanged) {
+        motion.moveTo(
+          camera,
+          zoomingByStep || event.sourceEvent?.type === "wheel",
+        );
         needsRefresh = true;
-        changed = true;
         sequence++;
-        announce({ loading: true });
       }
       paint();
       // Refill the overscan before it runs out, even during a long gesture.
-      if (!renderer.covers(camera, size) && timer === undefined) schedule();
+      // Start loading a new grid without waiting for wheel idle
+      if (
+        timer === undefined &&
+        (renderer.needsGrid(camera) || !renderer.covers(camera, size))
+      )
+        schedule(32);
     })
     .on("end", () => {
       moving = false;
-      if (changed) schedule();
-      else paint();
+      if (needsRefresh && refreshing !== sequence && active && !destroyed)
+        schedule();
+      paint();
     });
   select(canvas).call(behavior).on("dblclick.zoom", null);
+  const zoomBy = (factor: number) => {
+    zoomingByStep = true;
+    try {
+      select(canvas).call(behavior.scaleBy, factor);
+    } finally {
+      zoomingByStep = false;
+    }
+  };
+  const interactive = () =>
+    active && !moving && !motion.animating && !needsRefresh && !status.loading;
   const point = (event: MouseEvent) => {
     const bounds = canvas.getBoundingClientRect();
     return [event.clientX - bounds.left, event.clientY - bounds.top] as const;
   };
   const hover = (event: MouseEvent) => {
-    if (!active || moving || status.loading) return;
+    if (!interactive()) return;
     const [x, y] = point(event),
-      hit = renderer.pick(x, y);
+      hit = renderer.pick(x, y, camera);
     const nextId = hit?.region.id ?? null;
     const regionChanged = hoveredId !== nextId;
     hoveredId = nextId;
@@ -302,21 +303,21 @@ export const createHexMap = (
     paint();
   };
   const click = (event: MouseEvent) => {
-    if (!active || moving || status.loading) return;
-    const region = renderer.pick(...point(event))?.region;
+    if (!interactive()) return;
+    const region = renderer.pick(...point(event), camera)?.region;
     if (region) options.onSelect(region);
   };
   const edit = (event: MouseEvent) => {
     event.preventDefault();
-    if (!active || moving || status.loading) return;
-    const region = renderer.pick(...point(event))?.region;
+    if (!interactive()) return;
+    const region = renderer.pick(...point(event), camera)?.region;
     if (region) options.onEdit(region);
   };
   const keydown = (event: KeyboardEvent) => {
     if (!active) return;
     if (event.key === "+" || event.key === "=" || event.key === "-") {
       event.preventDefault();
-      select(canvas).call(behavior.scaleBy, event.key === "-" ? 1 / 1.6 : 1.6);
+      zoomBy(event.key === "-" ? 1 / 1.6 : 1.6);
     } else if (event.key === "F2" && selectedId) {
       const region = tree.byId.get(selectedId);
       if (region) {
@@ -334,8 +335,8 @@ export const createHexMap = (
   return {
     invalidate() {
       sequence++;
-      cache.clear();
-      missing.clear();
+      renderer.finishTransition();
+      boundaries.clear();
       clearHover();
       schedule();
     },
@@ -344,14 +345,21 @@ export const createHexMap = (
       active = next;
       if (!active) {
         sequence++;
+        boundaries.cancel();
+        waitingForCoverage = false;
         clearTimeout(timer);
         timer = undefined;
         cancelAnimationFrame(frame);
         frame = 0;
         moving = false;
+        motion.moveTo(camera, false);
+        renderer.finishTransition();
         clearHover();
       } else if (needsRefresh) schedule();
-      else paint();
+      else {
+        announce({});
+        paint();
+      }
     },
     update(
       nextRegions: Region[],
@@ -368,10 +376,9 @@ export const createHexMap = (
         sequence++;
         clearHover();
         regions = nextRegions;
+        base = boundaryFrontier(regions);
         tree = buildTree({ regions, footprints: [] });
-        const keys = new Set(regions.map((r) => r.boundaryKey));
-        for (const key of cache.keys()) if (!keys.has(key)) cache.delete(key);
-        for (const key of missing) if (!keys.has(key)) missing.delete(key);
+        boundaries.retain(new Set(regions.map((r) => r.boundaryKey)));
         schedule();
       } else paint();
     },
@@ -397,9 +404,7 @@ export const createHexMap = (
         });
       else schedule();
     },
-    zoom(factor: number) {
-      select(canvas).call(behavior.scaleBy, factor);
-    },
+    zoom: zoomBy,
     reset() {
       sequence++;
       initialized = false;
@@ -409,6 +414,7 @@ export const createHexMap = (
     },
     async focus(id: string) {
       if (!tree.byId.has(id)) return;
+      waitingForCoverage = false;
       clearTimeout(timer);
       timer = undefined;
       const token = ++sequence;
@@ -416,9 +422,12 @@ export const createHexMap = (
       const targets = boundaryFrontier(regions, id);
       announce({ loading: true });
       try {
-        await load(targets.map((r) => r.boundaryKey!));
+        await load(
+          targets.map((r) => r.boundaryKey!),
+          token,
+        );
         if (destroyed || token !== sequence) return;
-        const bounds = boundsFor(targets);
+        const bounds = boundaries.boundsFor(targets);
         if (bounds) {
           initialized = true;
           setCamera(fitBounds(bounds, size));
@@ -440,7 +449,7 @@ export const createHexMap = (
       canvas.removeEventListener("click", click);
       canvas.removeEventListener("dblclick", edit);
       canvas.removeEventListener("keydown", keydown);
-      cache.clear();
+      boundaries.clear();
     },
   };
 };
